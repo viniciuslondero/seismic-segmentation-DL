@@ -1,0 +1,38 @@
+# Code only. Seismic data, models, predictions and figures never go in git.
+
+# Seismic data
+3D_Seismic/
+TrainingSeismic/
+PredictedSeismic/
+*.sgy
+*.segy
+*.SGY
+*.SEGY
+
+# Everything the scripts write: checkpoints, predictions, figures...
+segmentation_output/*
+*.pt
+*.pth
+*.npy
+*.npz
+*.bak
+# Painted annotations are data too, so they stay out as well (*.npz above).
+
+# Figures and tables
+*.png
+*.jpg
+*.jpeg
+*.pdf
+*.csv
+
+# Old copies of the scripts (git history replaces them)
+backup/
+
+# Python / editor
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.vscode/
+.claude/settings.local.json
+
+ARTICLE_NOTES.md
