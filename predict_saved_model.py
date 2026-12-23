@@ -37,7 +37,8 @@
 #             see CFG.predict_from_volume -- requires CFG.predict_line_range)
 #     Cell 4  3D class + probability cube from one checkpoint (optional, see
 #             CFG.build_probability_cube); predict_direction = "both"
-#             combines inline and crossline predictions (CFG.both_combine)
+#             combines inline and crossline predictions (CFG.both_combine),
+#             "4dir" / "8dir" average sections in 4 / 8 directions
 #
 #  This is the ONLY script that predicts. train_segmentation.py just trains
 #  and saves the checkpoints this one loads.
@@ -126,6 +127,14 @@ build_probability_cube = True
 # silently mapped to the wrong channel. Empty list = class cube only.
 prob_cube_class_names = ["Class 3"]
 
+# Despeckle the class cube (every direction mode): minority-class objects
+# smaller than the checkpoint's min_object_pixels are reassigned, section by
+# section, to their second most likely class ("4dir" / "8dir" / "16dir":
+# whole inlines, once every tile is done). A rule-based post-processing
+# step, so False by default: the cube is then the model's argmax as is.
+# When True, "_despeckled" is added to the cube file names.
+despeckle_cube = False
+
 # --- Cell 4 with predict_direction = "both" -----------------------------------
 # Class whose inline-vs-crossline probability difference is written as an
 # extra cube (|p_inline - p_xline|, 0 = both directions agree, 1 = one says
@@ -142,7 +151,7 @@ build_disagreement_cube = False
 #           to 1, then argmax. The most confident direction wins, so a
 #           thin body seen clearly by one direction survives.
 # The mode is part of the output file names, so runs don't overwrite each other.
-both_combine = "max"
+both_combine = "mean"
 if both_combine not in ("mean", "max"):
     raise ValueError(f"both_combine must be 'mean' or 'max', got {both_combine!r}")
 # Crosslines to predict for the averaging. None = every crossline in the
@@ -159,6 +168,18 @@ both_ram_gb = 4.0
 # Number of evenly spaced QC figures (seismic / inline only / averaged /
 # disagreement) saved from the cube run.
 both_qc_figures = 6
+
+# --- Cell 4 with predict_direction = "4dir" / "8dir" --------------------------
+# MC-dropout passes per direction. None = the checkpoint's mc_samples divided
+# by the number of directions, rounded up (15 -> 4 for 4dir, 2 for 8dir, 1 for
+# 16dir), so
+# the GPU work per voxel stays about that of one single-direction run.
+multi_mc_samples_per_direction = None
+# RAM (GB) for one tile of the cube: the area is predicted tile by tile, each
+# loaded with a margin of multi_margin traces so every section through it is
+# long and has its full 2.5D context.
+multi_ram_gb = 48.0
+multi_margin = 160
 
 # =============================================================================
 #  QUICK CONFIG -- the things you'll actually change between runs.
@@ -187,9 +208,21 @@ xline_byte = 193
 #             a direction-disagreement volume, |p_inline - p_xline| for
 #             disagreement_class_name.
 #             predict_line_range / predict_stride then refer to INLINES.
-predict_direction = "inline"
-if predict_direction not in ("inline", "xline", "both"):
-    raise ValueError(f"predict_direction must be 'inline', 'xline' or 'both', got {predict_direction!r}")
+#   "4dir"    vertical sections in 4 directions (0, 45, 90, 135 deg; 0 = inline)
+#   "8dir"    vertical sections in 8 directions (every 22.5 deg)
+#   "16dir"   vertical sections in 16 directions (every 11.25 deg)
+#             For each direction the area is covered by parallel sections
+#             one bin apart (traces interpolated from the 4 nearest real
+#             traces; 2.5D context = the parallel neighbours), and the
+#             directions' class probabilities are AVERAGED per voxel, then
+#             argmax. Cube only (Cell 4); Cell 3 predicts inlines. The cube
+#             covers the inlines in predict_line_range (written every
+#             predict_stride-th) and the crosslines in both_xline_range
+#             (None = all). Needs square bins.
+predict_direction = "8dir"
+if predict_direction not in ("inline", "xline", "both", "4dir", "8dir", "16dir"):
+    raise ValueError(f"predict_direction must be 'inline', 'xline', 'both', '4dir', '8dir' or '16dir', "
+                     f"got {predict_direction!r}")
 predict_axis = "crossline" if predict_direction == "xline" else "inline"   # segyio terms
 predict_stride = 2             # every Nth line
 predict_line_range = (1000, 1100)   # (start, end) inclusive -- MUST be set to run Cell 3 or Cell 4
@@ -269,6 +302,10 @@ CFG = SimpleNamespace(
     both_mc_samples_per_direction=both_mc_samples_per_direction,
     both_ram_gb=both_ram_gb,
     both_qc_figures=both_qc_figures,
+    despeckle_cube=despeckle_cube,
+    multi_mc_samples_per_direction=multi_mc_samples_per_direction,
+    multi_ram_gb=multi_ram_gb,
+    multi_margin=multi_margin,
     predict_line_range=predict_line_range,
     checkpoint_paths=checkpoint_paths,
     show_figures=show_figures,
@@ -638,9 +675,9 @@ if CFG.predict_from_volume:
             "(2100, 2140) -- start with a bounded range. Predicting an entire survey in one "
             "go is expensive and this is meant to be tried on a modest chunk first.")
 
-    if CFG.predict_direction == "both":
-        print("predict_direction='both': Cell 3 predicts INLINES only (averaging with "
-              "crosslines happens in the probability cube, Cell 4).")
+    if CFG.predict_direction != CFG.predict_axis.replace("crossline", "xline"):
+        print(f"predict_direction={CFG.predict_direction!r}: Cell 3 predicts INLINES only "
+              f"(combining directions happens in the probability cube, Cell 4).")
     lo, hi = CFG.predict_line_range
     numbers = list(range(lo, hi + 1, CFG.predict_stride))
     print(f"Predicting {CFG.predict_axis} {lo}..{hi} step {CFG.predict_stride} "
@@ -900,7 +937,8 @@ def build_both_cube(arch, m, inline_numbers, prob_cube_classes, tag):
 
             pred_masked = pred.copy()
             pred_masked[~ln.roi_mask] = L.IGNORE_INDEX
-            pred_clean = L.clean_prediction(pred_masked, prob, _mop, classes=list(_mop.keys()))
+            pred_clean = (L.clean_prediction(pred_masked, prob, _mop, classes=list(_mop.keys()))
+                          if CFG.despeckle_cube else pred_masked)
             pred_export = pred_clean.astype(np.float32)
             pred_export[pred_clean == L.IGNORE_INDEX] = -1.0
             class_acc.add(L.to_full_section(pred_export, ln, fill_value=-1.0))
@@ -915,7 +953,8 @@ def build_both_cube(arch, m, inline_numbers, prob_cube_classes, tag):
             if k in qc_k:
                 pil = cls_il.astype(np.uint8)
                 pil[~ln.roi_mask] = L.IGNORE_INDEX
-                pil = L.clean_prediction(pil, prob_il, _mop, classes=list(_mop.keys()))
+                if CFG.despeckle_cube:
+                    pil = L.clean_prediction(pil, prob_il, _mop, classes=list(_mop.keys()))
                 qc_ready.append((ln, pil, pred_clean, dis))   # matplotlib stays on the main thread
 
             cube_numbers.append(number)
@@ -1017,6 +1056,249 @@ def build_both_cube(arch, m, inline_numbers, prob_cube_classes, tag):
              f"crossline prediction there)." if dis_acc is not None else ""))
 
 
+def _context_grid_step(cfg_ax, axis, line_numbers):
+    """2.5D neighbour spacing of `axis` in grid steps (the increment, in line
+    numbers, divided by the survey's line-number step)."""
+    inc = 1
+    for ax in cfg_ax.line_axes:
+        if (ax.get("segyio_axis", ax["name"]) == axis
+                and L.same_volume_file(ax.get("volume"), CFG.predict_volume_path)):
+            inc = ax.get("increment", 1)
+            break
+    line_step = abs(int(line_numbers[1]) - int(line_numbers[0])) if len(line_numbers) > 1 else 1
+    return inc / line_step
+
+
+def build_multi_cube(arch, m, inline_numbers, prob_cube_classes, tag, n_directions):
+    """
+    predict_direction = "4dir" / "8dir": vertical sections in n_directions
+    directions (0 = inline, 90 = crossline, every 180/n deg), each direction's
+    class probabilities spread back onto the grid, AVERAGED over the
+    directions per voxel, then argmax (see the MULTI-DIRECTION section of
+    seismic_seg_lib).
+
+    The area -- the inlines spanned by inline_numbers x the crosslines in
+    both_xline_range (None = all) -- is predicted tile by tile (multi_ram_gb),
+    each tile loaded with a multi_margin-trace margin. Every requested inline
+    is written to the cubes. Finished tiles are recorded next to the scratch
+    files, so a stopped run resumes where it was. Traces that are all zero
+    (e.g. a survey's empty corners) get -1, as no-data.
+    """
+    import json
+    C = m["n_classes"]
+    angles = L.direction_angles(n_directions)
+    mc_dir = CFG.multi_mc_samples_per_direction or max(1, int(np.ceil(m["cfg"].mc_samples / n_directions)))
+    _mop = L.default_min_object_pixels(m["cfg"], minority=m["minority"])
+
+    with L.open_volume(CFG.predict_volume_path, CFG.iline_byte, CFG.xline_byte) as VOL:
+        ilines, xlines = np.asarray(VOL.ilines), np.asarray(VOL.xlines)
+        samples = np.asarray(VOL.samples)
+        NI, NX, H = len(ilines), len(xlines), len(samples)
+        z0, dz = float(samples[0]), float(samples[1] - samples[0])
+        il_pos = {int(v): k for k, v in enumerate(ilines)}
+        missing = [int(n) for n in inline_numbers if int(n) not in il_pos]
+        if missing:
+            print(f"  {len(missing)} requested inline(s) not in the volume -- skipped "
+                  f"(first: {missing[0]}).")
+        rows = sorted(il_pos[int(n)] for n in inline_numbers if int(n) in il_pos)
+        if not rows:
+            raise ValueError("None of the requested inlines is in the volume.")
+        row_out = {r: k for k, r in enumerate(rows)}
+        out_numbers = [int(ilines[r]) for r in rows]
+        i_lo, i_hi = rows[0], rows[-1] + 1
+        if CFG.both_xline_range is not None:
+            cols = np.where((xlines >= CFG.both_xline_range[0]) & (xlines <= CFG.both_xline_range[1]))[0]
+            if not len(cols):
+                raise ValueError(f"both_xline_range={CFG.both_xline_range} contains no crossline of "
+                                 f"this volume ({xlines.min()}..{xlines.max()}).")
+            j_lo, j_hi = int(cols[0]), int(cols[-1]) + 1
+        else:
+            j_lo, j_hi = 0, NX
+        xl_out = xlines[j_lo:j_hi]
+
+        # Trace coordinates (export) and bin size (rotated sections need square bins)
+        if VOL.tracecount != NI * NX:
+            raise ValueError(f"{os.path.basename(CFG.predict_volume_path)} is not a full rectangle "
+                             f"of {NI} x {NX} traces -- '{CFG.predict_direction}' needs one.")
+        rx = VOL.attributes(L.segyio.TraceField.CDP_X)[:].astype(np.float64)
+        ry = VOL.attributes(L.segyio.TraceField.CDP_Y)[:].astype(np.float64)
+        if np.all(rx == 0) and np.all(ry == 0):
+            rx = VOL.attributes(L.segyio.TraceField.SourceX)[:].astype(np.float64)
+            ry = VOL.attributes(L.segyio.TraceField.SourceY)[:].astype(np.float64)
+        sc = VOL.attributes(L.segyio.TraceField.SourceGroupScalar)[:].astype(np.float64)
+        mult = np.ones_like(sc)
+        mult[sc < 0] = 1.0 / np.abs(sc[sc < 0])
+        mult[sc > 0] = sc[sc > 0]
+        xy = np.stack([rx * mult, ry * mult], 1).reshape(NI, NX, 2)
+        d_il = float(np.median(np.linalg.norm(xy[1:, ::50] - xy[:-1, ::50], axis=-1)))
+        d_xl = float(np.median(np.linalg.norm(xy[::50, 1:] - xy[::50, :-1], axis=-1)))
+        if not 0.95 < d_il / d_xl < 1.05:
+            raise ValueError(f"Bins are not square ({d_il:.2f} m between inlines, {d_xl:.2f} m between "
+                             f"crosslines): rotated sections would be stretched. Use 'inline', "
+                             f"'xline' or 'both' for this survey.")
+        trace_xy_by_number = {int(ilines[r]): xy[r, j_lo:j_hi] for r in rows}
+        del xy, rx, ry, sc, mult
+
+        # 2.5D context: parallel neighbour sections at the model's spacing
+        if m["cfg"].use_25d:
+            cfg_il = L.ensure_context_volume(m["cfg"], "inline", CFG.predict_volume_path,
+                                             increment=CFG.predict_context_increment)[0]
+            cfg_xl = L.ensure_context_volume(m["cfg"], "crossline", CFG.predict_volume_path,
+                                             increment=CFG.predict_context_increment)[0]
+            R = int(m["cfg"].context_radius)
+            steps = {"inline": _context_grid_step(cfg_il, "inline", ilines),
+                     "crossline": _context_grid_step(cfg_xl, "crossline", xlines)}
+        else:
+            cfg_il, R, steps = m["cfg"], 0, {"inline": 1.0, "crossline": 1.0}
+        norm_stats = norm_stats_for(m, cfg_il, "inline", out_numbers, VOL)
+        if norm_stats is None:
+            raise ValueError("No normalization statistics for the multi-direction cube.")
+
+        # Tiles
+        M = int(CFG.multi_margin)
+        T = L.multi_direction_tile_size(C, H, M, CFG.multi_ram_gb)
+        ei = np.linspace(i_lo, i_hi, int(np.ceil((i_hi - i_lo) / T)) + 1).astype(int)
+        ej = np.linspace(j_lo, j_hi, int(np.ceil((j_hi - j_lo) / T)) + 1).astype(int)
+        tiles = [(a, b) for a in range(len(ei) - 1) for b in range(len(ej) - 1)]
+        print(f"\n'{CFG.predict_direction}' cube for {arch}: {n_directions} directions "
+              f"({', '.join(f'{a:g}' for a in angles)} deg; 0 = inline), {mc_dir} MC sample(s) per "
+              f"direction, combined by mean.\n"
+              f"  Area: inlines {ilines[i_lo]}-{ilines[i_hi - 1]}, crosslines {xl_out[0]}-{xl_out[-1]}; "
+              f"{len(out_numbers)} inline(s) written. Bins {d_il:.1f} x {d_xl:.1f} m. "
+              f"2.5D: {2 * R + 1} channel(s), neighbours every {steps['inline']:g} (inline-like) / "
+              f"{steps['crossline']:g} (crossline-like) grid step(s).\n"
+              f"  {len(tiles)} tile(s) of up to {T} x {T} traces, margin {M}; "
+              f"despeckle {'ON' if CFG.despeckle_cube else 'off'}.")
+
+        # Scratch cubes (inline, sample, crossline) + progress, kept until the end
+        base = os.path.join(CFG.predictions_3d_dir, f"_scratch_multi_{tag}")
+        prog_fp = base + "_progress.json"
+        done = json.load(open(prog_fp)) if os.path.exists(prog_fp) else []
+        shape = (len(out_numbers), H, len(xl_out))
+        cubes = {}
+        # "second": each voxel's runner-up class, kept so despeckling can run on
+        # whole inlines once every tile is done -- done per tile, an object
+        # crossing a tile edge would be cut in two there and its pieces judged
+        # (and possibly removed) separately.
+        keys = [("class", np.int8)] + [(f"p{c}", np.float16) for c in prob_cube_classes]
+        if CFG.despeckle_cube:
+            keys.append(("second", np.int8))
+        for key, dt in keys:
+            fp = f"{base}_{key}.npy"
+            resume = bool(done) and os.path.exists(fp)
+            cubes[key] = np.lib.format.open_memmap(fp, mode="r+" if resume else "w+", dtype=dt, shape=shape)
+        if done and not all(os.path.exists(f"{base}_{k}.npy") for k in cubes):
+            done = []
+        if done:
+            print(f"  Resuming: {len(done)} of {len(tiles)} tile(s) already done.")
+
+        t_all = time.time()
+        for a, b in tiles:
+            key = f"{a}_{b}"
+            if key in done:
+                continue
+            ti, tj = int(ei[a]), int(ej[b])
+            nTi, nTj = int(ei[a + 1] - ti), int(ej[b + 1] - tj)
+            if not any(ti <= r < ti + nTi for r in rows):
+                done.append(key)
+                continue
+            bi0, bj0 = max(0, ti - M), max(0, tj - M)
+            bi1, bj1 = min(NI, ti + nTi + M), min(NX, tj + nTj + M)
+            print(f"\n  Tile {len(done) + 1}/{len(tiles)}: inlines {ilines[ti]}-{ilines[ti + nTi - 1]}, "
+                  f"crosslines {xlines[tj]}-{xlines[tj + nTj - 1]} ({nTi} x {nTj} traces)")
+            t0 = time.time()
+            V = np.empty((bi1 - bi0, bj1 - bj0, H), dtype=np.float32)
+            for k in range(bi1 - bi0):
+                V[k] = VOL.iline[int(ilines[bi0 + k])][bj0:bj1]
+            dead = (V[ti - bi0:ti - bi0 + nTi, tj - bj0:tj - bj0 + nTj] == 0).all(-1)   # (nTi, nTj)
+            mean, _ = L.predict_multi_direction_tile(
+                m["model"], V, (bi0, bj0), (ti, tj), (nTi, nTj), angles,
+                n_classes=C, class_bias=m["bias"], mc_samples=mc_dir, patch=m["cfg"].patch,
+                stride=m["cfg"].stride_infer, device=DEVICE, norm_stats=norm_stats,
+                context_radius=R, context_step=steps, z_start=z0, sample_interval=dz,
+                trace_spacing=d_xl, model_no_data=m["cfg"],
+                output_no_data=CFG if CFG.mask_no_data_zones else None,
+                infer_batch_size=CFG.infer_batch_size, fp16=CFG.use_fp16,
+                prefetch=CFG.prefetch_lines, post_workers=CFG.background_postprocess)
+            del V
+            for k in range(nTi):
+                r = ti + k
+                if r not in row_out:
+                    continue
+                pc = mean[k]                                          # (nTj, C, H)
+                none = ~np.isfinite(pc).all(1) | dead[k][:, None]    # (nTj, H)
+                pc = np.nan_to_num(pc, nan=0.0)
+                cls = pc.argmax(1).astype(np.int16)                   # (nTj, H)
+                cls[none] = -1
+                o, c0 = row_out[r], tj - j_lo
+                cubes["class"][o, :, c0:c0 + nTj] = cls.T.astype(np.int8)
+                if CFG.despeckle_cube:
+                    rest = pc.copy()
+                    np.put_along_axis(rest, rest.argmax(1)[:, None, :], -np.inf, axis=1)
+                    cubes["second"][o, :, c0:c0 + nTj] = rest.argmax(1).T.astype(np.int8)
+                    del rest
+                for c in prob_cube_classes:
+                    pr = pc[:, c, :].astype(np.float16)
+                    pr[none] = -1
+                    cubes[f"p{c}"][o, :, c0:c0 + nTj] = pr.T
+            del mean
+            for cube in cubes.values():
+                cube.flush()
+            done.append(key)
+            json.dump(done, open(prog_fp, "w"))
+            torch.cuda.empty_cache()
+            print(f"  Tile done in {(time.time() - t0) / 60:.1f} min "
+                  f"(total {(time.time() - t_all) / 60:.1f} min)")
+
+        # Despeckle whole inlines (see "second" above), the same rule as
+        # L.clean_prediction on a 2D line: a minority-class object smaller
+        # than min_object_pixels takes each pixel's runner-up class. If a run
+        # stops part-way through this step, delete the scratch files and rerun:
+        # resuming would despeckle some inlines twice.
+        if CFG.despeckle_cube and "despeckled" not in done:
+            t0 = time.time()
+            n_changed = 0
+            for o in range(shape[0]):
+                cls = np.array(cubes["class"][o])                      # (H, nX), a copy
+                p2 = cls.astype(np.uint8)
+                p2[cls < 0] = L.IGNORE_INDEX
+                sec = np.array(cubes["second"][o], dtype=np.intp)
+                rank = np.zeros((C,) + cls.shape, np.float32)      # top 2, enough for the rule
+                np.put_along_axis(rank, sec[None], 1.0, axis=0)
+                np.put_along_axis(rank, np.where(cls < 0, sec, cls).astype(np.intp)[None], 2.0, axis=0)
+                p2 = L.clean_prediction(p2, rank, _mop, classes=list(_mop.keys()))
+                new = np.where(cls < 0, -1, p2.astype(np.int16)).astype(np.int8)
+                n_changed += int((new != cls).sum())
+                cubes["class"][o] = new
+            del cls, sec, p2, rank, new   # no view may keep the scratch file open
+            cubes["class"].flush()
+            done.append("despeckled")
+            json.dump(done, open(prog_fp, "w"))
+            print(f"  Despeckled {shape[0]} whole inline(s) (min_object_pixels {_mop}): "
+                  f"{n_changed} voxel(s) reassigned, {(time.time() - t0) / 60:.1f} min.")
+
+    written = []
+    outputs = [(f"class_cube_{tag}.sgy", "class")] + \
+              [(f"{prob_cube_classes[c]}_prob_cube_{tag}.sgy", f"p{c}") for c in prob_cube_classes]
+    for fname, key in outputs:
+        L.export_volume_cube_segy(os.path.join(CFG.predictions_3d_dir, fname), cubes[key], "inline",
+                                  out_numbers, trace_xy_by_number, xl_out, z0, dz)
+        written.append(fname)
+
+    # Drop every reference before deleting the scratch files (Windows locks
+    # memory-mapped files while any reference is alive).
+    paths = [f"{base}_{k}.npy" for k in cubes]
+    cubes.clear()
+    cube = None
+    gc.collect()
+    for fp in paths + [prog_fp]:
+        L._remove_quietly(fp)
+
+    print("Saved " + ", ".join(written) + ".")
+    print(f"Class cube values are class indices "
+          f"({', '.join(f'{i}={n}' for i, n in enumerate(m['class_names']))}); -1 = not evaluated.")
+
+
 if CFG.build_probability_cube:
     if CFG.predict_line_range is None:
         raise ValueError("CFG.build_probability_cube=True requires CFG.predict_line_range.")
@@ -1036,8 +1318,11 @@ if CFG.build_probability_cube:
           f"({len(cube_numbers_requested)} line(s) requested) from "
           f"{os.path.basename(CFG.predict_volume_path)}, checkpoint={arch}\n")
 
-    tag = (f"{arch}_{('both-' + CFG.both_combine) if CFG.predict_direction == 'both' else CFG.predict_axis}"
-           f"_{lo}-{hi}_step{CFG.predict_stride}")
+    _dir_tag = (f"both-{CFG.both_combine}" if CFG.predict_direction == "both"
+                else f"{CFG.predict_direction}-mean" if CFG.predict_direction.endswith("dir")
+                else CFG.predict_axis)
+    tag = (f"{arch}_{_dir_tag}_{lo}-{hi}_step{CFG.predict_stride}"
+           + ("_despeckled" if CFG.despeckle_cube else ""))
     upper_bound = len(cube_numbers_requested)
 
     # Streamed to disk (see L.CubeAccumulator) instead of accumulated as
@@ -1061,6 +1346,9 @@ if CFG.build_probability_cube:
 
     if CFG.predict_direction == "both":
         build_both_cube(arch, m, cube_numbers_requested, prob_cube_classes, tag)
+    elif CFG.predict_direction.endswith("dir"):
+        build_multi_cube(arch, m, cube_numbers_requested, prob_cube_classes, tag,
+                         n_directions=int(CFG.predict_direction[:-3]))
     else:
         prob_accs = {}
         class_acc = None
@@ -1098,7 +1386,8 @@ if CFG.build_probability_cube:
 
                 pred_masked = pred.copy()
                 pred_masked[~ln.roi_mask] = L.IGNORE_INDEX
-                pred_clean = L.clean_prediction(pred_masked, prob, _mop, classes=list(_mop.keys()))
+                pred_clean = (L.clean_prediction(pred_masked, prob, _mop, classes=list(_mop.keys()))
+                              if CFG.despeckle_cube else pred_masked)
                 pred_export = pred_clean.astype(np.float32)
                 pred_export[pred_clean == L.IGNORE_INDEX] = -1.0
                 class_acc.add(L.to_full_section(pred_export, ln, fill_value=-1.0))

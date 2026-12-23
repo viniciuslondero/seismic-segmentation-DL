@@ -41,7 +41,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() els
 
 # ---- THE CUBE TO CONVERT ----------------------------------------------------
 SEGY_PATH = os.path.join(ROOT, "segmentation_output", "predictions_3d",
-                         "class_cube_unetplusplus_inline_1000-1100_step2.sgy")
+                         "class_cube_unetplusplus_both-max_1000-1100_step2.sgy")
 # e.g. the chance of Class 3 instead:
 # SEGY_PATH = os.path.join(ROOT, "segmentation_output", "predictions_3d",
 #                          "class_3_prob_cube_unet_inline_1000-1100_step2.sgy")

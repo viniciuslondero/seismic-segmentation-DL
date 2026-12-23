@@ -1,0 +1,54 @@
+cff-version: 1.2.0
+message: "If you use this code in your work, please cite it as below."
+type: software
+title: "seismic-segmentation-DL: seismic segmentation with deep learning"
+abstract: >-
+  Pixel-wise classification of seismic data with deep learning. A few 2D lines
+  are painted by hand, U-Net, U-Net++ and DeepLabV3+ models with 2.5D input are
+  trained on them and compared by leave-one-line-out cross-validation, and the
+  best one classifies a whole 3D volume from vertical sections in several
+  directions. The output is SEG-Y class and probability cubes, and maps and 3D
+  bodies made from them.
+authors:
+  - family-names: "Lôndero"
+    given-names: "Vinícius"
+    affiliation: "Pontifícia Universidade Católica do Rio Grande do Sul"
+    orcid: "https://orcid.org/0000-0002-6840-850X"
+  - family-names: "Vargas-Guzmán"
+    given-names: "Edwin Leónidas"
+    affiliation: "Pontifícia Universidade Católica do Rio Grande do Sul"
+    orcid: "https://orcid.org/0000-0001-7136-4571"
+  - family-names: "Campos"
+    given-names: "Higor Jose Silva"
+    affiliation: "Pontifícia Universidade Católica do Rio Grande do Sul"
+    orcid: "https://orcid.org/0009-0001-4762-6065"
+  - family-names: "Genro"
+    given-names: "Laís"
+    affiliation: "Pontifícia Universidade Católica do Rio Grande do Sul"
+    orcid: "https://orcid.org/0000-0001-9565-2260"
+  - family-names: "Lupinacci"
+    given-names: "Wagner"
+    affiliation: "Universidade Federal Fluminense"
+    orcid: "https://orcid.org/0000-0002-5728-7423"
+  - family-names: "Haddad"
+    given-names: "Guilherme Dos Santos"
+    affiliation: "Pontifícia Universidade Católica do Rio Grande do Sul"
+    orcid: "https://orcid.org/0009-0003-0689-8843"
+  - family-names: "Barboza"
+    given-names: "Eduardo G."
+    affiliation: "Universidade Federal do Rio Grande do Sul"
+    orcid: "https://orcid.org/0000-0003-2107-6904"
+  - family-names: "Barili"
+    given-names: "Rosalia"
+    affiliation: "Pontifícia Universidade Católica do Rio Grande do Sul"
+    orcid: "https://orcid.org/0000-0001-8149-2710"
+repository-code: "https://github.com/viniciuslondero/seismic-segmentation-DL"
+license: MIT
+version: "1.0.0"
+date-released: "2026-12-23"
+keywords:
+  - seismic interpretation
+  - semantic segmentation
+  - deep learning
+  - U-Net
+  - SEG-Y

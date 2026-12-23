@@ -2087,8 +2087,12 @@ def detect_no_data_mask(seismic, threshold_ratio=0.02, margin=3, max_no_data_fra
     (stops at the first non-quiet row/column, same reasoning as before --
     never "jumps across" a real-signal gap to reach something beyond it).
 
+    Dead traces (constant from top to bottom) and the `margin` traces next to
+    them are always masked and left out of the max_no_data_fraction check
+    below.
+
     max_no_data_fraction: if the final result still covers more than this
-    fraction of the line, that's implausible for genuine padding on real
+    fraction of the line's live traces, that's implausible for genuine padding on real
     survey data and far more likely a failed detection -- masking is
     disabled ENTIRELY for this line rather than risk hiding a large block
     of real (possibly painted) data, and this prints a warning so it's
@@ -2161,15 +2165,36 @@ def detect_no_data_mask(seismic, threshold_ratio=0.02, margin=3, max_no_data_fra
     if right_run > 0:
         mask[:, max(0, W - right_run - margin):] = True
 
-    frac = float(mask.mean())
+    # Dead traces (constant from top to bottom: all-zero in the raw volume, a
+    # single constant once normalized) are no-data with certainty, wherever
+    # they are, so they are always masked and don't count towards the
+    # max_no_data_fraction check, which judges the detection on the LIVE
+    # traces only. Without this, a section running mostly through a survey's
+    # dead corner (multi-direction prediction) tripped the check and lost
+    # masking entirely, and its water column was labelled (2026-12-08).
+    # The `margin` traces next to a dead trace are just as certain (the safety
+    # band every edge run gets): a section clipping a dead corner's tip with
+    # only those few live traces would otherwise be 100% "flagged" and trip
+    # the check too (2026-12-09).
+    dead = np.ptp(seismic, axis=0) == 0
+    certain = dead.copy()
+    for d in range(1, margin + 1):
+        certain[d:] |= dead[:-d]
+        certain[:-d] |= dead[d:]
+    mask[:, certain] = True
+    judged = ~certain
+    frac = float(mask[:, judged].mean()) if judged.any() else 0.0
     if frac > max_no_data_fraction:
-        print(f"  WARNING: no-data detection flagged {frac:.1%} of this line -- implausible "
-             f"for genuine padding on real survey data, and far more likely a failed "
+        print(f"  WARNING: no-data detection flagged {frac:.1%} of this line's live traces -- "
+             f"implausible for genuine padding on real survey data, and far more likely a failed "
              f"detection than actual no-data this extensive. Disabling no-data masking "
-             f"ENTIRELY for this line rather than risk hiding real (possibly painted) data. "
-             f"Check this line's amplitude directly if genuine no-data really is this "
-             f"extensive, or lower threshold_ratio and retry.")
-        return np.zeros((H, W), dtype=bool)
+             f"for this line's live traces (dead traces and the {margin} next to them stay "
+             f"masked) rather than risk hiding real (possibly painted) data. Check this line's "
+             f"amplitude directly if genuine no-data really is this extensive, or lower "
+             f"threshold_ratio and retry.")
+        out = np.zeros((H, W), dtype=bool)
+        out[:, certain] = True
+        return out
     if verbose:
         print(f"    no-data mask: {frac:.1%} of the window flagged "
              f"(top={top_run}, bottom={bottom_run}, left={left_run}, right={right_run} rows/cols"
@@ -4536,11 +4561,13 @@ def _add_counts(acc, new):
 
 
 def evaluate_out_of_fold(lines, kfold_results, cfg, device, in_channels, archs=None, tol=2,
-                         focus_class=None, fp16=True, nested_bias=True, verbose=True):
+                         focus_class=None, fp16=True, nested_bias=True, despeckle=False,
+                         verbose=True):
     """
     Score each architecture on EVERY annotated line, each line predicted by
     the k-fold model that held it out (out-of-fold), the way prediction does
-    it: full-line sliding window, the class bias, despeckling. Needs
+    it: full-line sliding window, the class bias (and despeckling only if
+    despeckle=True; by default the raw argmax is scored). Needs
     run_kfold_cv(..., collect_oof=True) results.
 
     The class bias is tuned once per architecture on all folds' held-out
@@ -4565,7 +4592,7 @@ def evaluate_out_of_fold(lines, kfold_results, cfg, device, in_channels, archs=N
 
     Returns {arch: {"bias", "cm", "metrics", "tol" {class: (P, R, F1)},
     "contact" (contact_error_counts for focus_class, summed), "per_line"
-    [...], "preds" {line name: cleaned class map}}}.
+    [...], "preds" {line name: class map}}}.
     """
     archs = archs or list(kfold_results)
     focus = TARGET_CLASS if focus_class is None else focus_class
@@ -4603,7 +4630,8 @@ def evaluate_out_of_fold(lines, kfold_results, cfg, device, in_channels, archs=N
                                          infer_batch_size=getattr(cfg, "infer_batch_size", 32),
                                          fp16=fp16)
             del model
-            pred = clean_prediction(pred, prob, mop, classes=list(mop.keys()))
+            if despeckle:
+                pred = clean_prediction(pred, prob, mop, classes=list(mop.keys()))
             true = ln.labels()
             # Painted pixels outside the evaluated area (no-data mask) get no
             # prediction at all, here or in the real prediction; leave them out.
@@ -4665,7 +4693,7 @@ def enable_dropout(model):
 @torch.no_grad()
 def predict_line(model, line, patch, stride, device, n_classes=None,
                  class_bias=None, mc_samples=1, mask_to_roi=True, infer_batch_size=32,
-                 fp16=False):
+                 fp16=False, mc_dropout=None):
     """
     Sliding-window inference with Gaussian blending, optionally averaged over
     several MC-dropout passes for an epistemic-uncertainty estimate.
@@ -4722,7 +4750,10 @@ def predict_line(model, line, patch, stride, device, n_classes=None,
     n_classes = resolve_n_classes(n_classes)
     use_fp16 = bool(fp16) and device.type == "cuda"
     model.eval()
-    if mc_samples > 1:
+    # Dropout is on for MC averaging (mc_samples > 1), or when asked for
+    # explicitly: mc_dropout=True makes even a single pass a dropout sample
+    # (multi-direction prediction averages such passes across directions).
+    if mc_samples > 1 or mc_dropout:
         enable_dropout(model)
 
     bias = torch.zeros(n_classes, device=device) if class_bias is None \
@@ -4818,6 +4849,262 @@ def remove_small_objects(binary, min_size):
     keep[sizes >= min_size] = True
     keep[0] = False
     return keep[lab]
+
+
+# =============================================================================
+#  MULTI-DIRECTION PREDICTION (vertical sections at several azimuths)
+#
+#  A model trained on inline and crossline sections is applied to vertical
+#  sections in N directions (every 180/N deg; 0 = inline, 90 = crossline).
+#  For each direction the area is covered by parallel straight sections one
+#  bin apart, anchored on the survey grid (so 0 and 90 deg are exactly the
+#  inlines and crosslines). A section's traces are bilinearly interpolated
+#  from the 4 nearest real traces; its 2.5D context is the parallel sections
+#  of the same direction at the model's neighbour spacing. Each section's
+#  class probabilities are spread back onto the grid with the same bilinear
+#  weights, and the directions are averaged per voxel (mean). Assumes square
+#  bins (rotated sections are then sampled evenly in every direction).
+# =============================================================================
+def direction_angles(n_directions):
+    """[0, 180/n, 2*180/n, ...] degrees; 0 = inline sections, 90 = crossline."""
+    return [k * 180.0 / n_directions for k in range(n_directions)]
+
+
+def section_frame(angle_deg):
+    """
+    Unit vectors in grid-index units (i = inline index, j = crossline index):
+    e along the section, n towards the next parallel section. 0 deg gives
+    inline sections (traces along j, neighbours along i) and 90 deg crossline
+    sections, each with the 2.5D channel order the model was trained with.
+    Inline and crossline sections have opposite handedness in training, so
+    angles nearer 90 deg use the crossline one and the rest the inline one.
+    """
+    th = np.radians(angle_deg)
+    e = np.array([np.sin(th), np.cos(th)])
+    h = -1.0 if 45 < (angle_deg % 180) < 135 else 1.0
+    n = h * np.array([np.cos(th), -np.sin(th)])
+    return np.round(e, 12), np.round(n, 12)
+
+
+def grid_sections(angle_deg, block_origin, block_shape, target_origin, target_shape):
+    """
+    Sections of one direction through a loaded block of traces. The sections
+    are the lines t * n + s * e (t, s integers) through survey grid node
+    (0, 0), clipped to the block [block_origin, block_origin + block_shape)
+    and kept if they pass within one trace of the target area. Returns n and
+    a list of (W, 2) arrays of block-local fractional grid points.
+    """
+    e, n = section_frame(angle_deg)
+    b0 = np.asarray(block_origin, dtype=np.float64)
+    nI, nJ = block_shape
+    corners = b0[None] + np.array([[0, 0], [nI - 1, 0], [0, nJ - 1], [nI - 1, nJ - 1]], float)
+    tn, se = corners @ n, corners @ e
+    s = np.arange(np.floor(se.min()) - 1, np.ceil(se.max()) + 2)
+    lo = np.asarray(target_origin, dtype=np.float64) - b0
+    hi = lo + np.asarray(target_shape, dtype=np.float64)
+    out = []
+    for t in range(int(np.floor(tn.min())) - 1, int(np.ceil(tn.max())) + 2):
+        p = t * n[None] + s[:, None] * e[None] - b0[None]
+        r = np.round(p)
+        p = np.where(np.abs(p - r) < 1e-6, r, p)
+        ok = (p[:, 0] >= 0) & (p[:, 0] <= nI - 1) & (p[:, 1] >= 0) & (p[:, 1] <= nJ - 1)
+        if ok.sum() < 2:
+            continue
+        p = p[ok]
+        if np.any(np.all((p > lo - 1) & (p < hi), axis=1)):
+            out.append(p)
+    return n, out
+
+
+def gather_traces_bilinear(V, p):
+    """Traces (W, H) at fractional block points p (W, 2) from a block V (nI, nJ, H)."""
+    nI, nJ = V.shape[:2]
+    pi = np.clip(p[:, 0], 0, nI - 1)
+    pj = np.clip(p[:, 1], 0, nJ - 1)
+    i0 = np.floor(pi).astype(np.int64)
+    j0 = np.floor(pj).astype(np.int64)
+    fi, fj = pi - i0, pj - j0
+    i1, j1 = np.minimum(i0 + 1, nI - 1), np.minimum(j0 + 1, nJ - 1)
+    out = (((1 - fi) * (1 - fj))[:, None] * V[i0, j0] + (fi * (1 - fj))[:, None] * V[i1, j0]
+           + ((1 - fi) * fj)[:, None] * V[i0, j1] + (fi * fj)[:, None] * V[i1, j1])
+    return out.astype(np.float32)
+
+
+def splat_section_probs(acc, wsum, q, prob, roi):
+    """
+    Add one section's probabilities onto the grid with bilinear weights.
+    acc (nI, nJ, C, H) and wsum (nI, nJ, H) are the target accumulators, q
+    (W, 2) the section's points in target-grid coordinates, prob (C, H, W),
+    roi (H, W) bool (no-data pixels get no weight). wsum=None leaves the
+    weights alone (several passes of one section share one weight sum).
+
+    Points two apart along a straight section are >= sqrt(2) grid units apart
+    along its dominant axis, so within each parity class every point lands on
+    a different node for each of the 4 corners: plain fancy-index += is then
+    exact, and much faster than np.add.at.
+    """
+    nI, nJ = acc.shape[:2]
+    i0 = np.floor(q[:, 0]).astype(np.int64)
+    j0 = np.floor(q[:, 1]).astype(np.int64)
+    fi, fj = q[:, 0] - i0, q[:, 1] - j0
+    pt = prob.transpose(2, 0, 1)                      # (W, C, H)
+    rt = roi.T.astype(np.float32)                     # (W, H)
+    for par in (0, 1):
+        sel = np.arange(par, len(q), 2)
+        for di, dj, w in ((0, 0, (1 - fi) * (1 - fj)), (1, 0, fi * (1 - fj)),
+                          (0, 1, (1 - fi) * fj), (1, 1, fi * fj)):
+            a, b, ws = i0[sel] + di, j0[sel] + dj, w[sel]
+            ok = (ws > 1e-9) & (a >= 0) & (a < nI) & (b >= 0) & (b < nJ)
+            if not ok.any():
+                continue
+            k = sel[ok]
+            wr = ws[ok, None] * rt[k]                 # (n, H)
+            if wsum is not None:
+                wsum[a[ok], b[ok]] += wr
+            acc[a[ok], b[ok]] += pt[k] * wr[:, None, :]
+
+
+def _ordered_parallel(items, fn, workers, depth):
+    """Yield (item, fn(item)) in order, with up to `depth` items being built
+    ahead by `workers` threads (numpy releases the GIL in the heavy parts)."""
+    from concurrent.futures import ThreadPoolExecutor
+    from collections import deque
+    it = iter(items)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        pending = deque()
+        for x in it:
+            pending.append((x, ex.submit(fn, x)))
+            if len(pending) >= depth:
+                break
+        while pending:
+            x, fut = pending.popleft()
+            nxt = next(it, None)
+            if nxt is not None:
+                pending.append((nxt, ex.submit(fn, nxt)))
+            yield x, fut.result()
+
+
+def predict_multi_direction_tile(model, V, block_origin, target_origin, target_shape, angles, *,
+                                 n_classes, class_bias, mc_samples, patch, stride, device,
+                                 norm_stats, context_radius, context_step, z_start, sample_interval,
+                                 trace_spacing, model_no_data=None, output_no_data=None,
+                                 infer_batch_size=64, fp16=False, prefetch=2, post_workers=2,
+                                 mc_dropout=True, separate_passes=False, build_workers=8,
+                                 log=print):
+    """
+    Mean class probabilities over `angles` for one target area.
+
+    V: block of raw traces (nI, nJ, H) loaded around the target, with
+    block_origin its first (inline index, crossline index) in the survey.
+    target_origin / target_shape: the area to predict, inside the block.
+    context_step: {"inline": s_il, "crossline": s_xl} 2.5D neighbour spacing
+    in grid steps (inline-like directions use s_il, crossline-like s_xl).
+    model_no_data: config with the checkpoint's own no-data settings (as a
+    line built from the volume gets them), output_no_data: the prediction
+    run's override (apply_no_data_mask_override); either may be None.
+    mc_dropout=True: every pass is an MC-dropout sample, also when
+    mc_samples is 1 (16 directions x 1 pass), so every direction count
+    averages the same kind of predictions.
+    build_workers: threads building sections ahead of the GPU (bilinear
+    traces, 2.5D channels, normalization, no-data mask); 1 = one background
+    thread (prefetch_lines).
+    separate_passes=True: each section is built once and predicted
+    mc_samples times (one dropout pass each), and every pass is kept apart:
+    returns a LIST of mc_samples means instead of one (for evaluations that
+    share passes between settings; memory grows with mc_samples).
+
+    Returns (mean, n_dir): mean (nTi, nTj, C, H) float32, NaN where no
+    direction predicted; n_dir (nTi, nTj, H) uint8, the directions that did.
+    """
+    C = n_classes
+    H = V.shape[2]
+    center, scale, lim = norm_stats
+    R = int(context_radius)
+    nTi, nTj = target_shape
+    oi = target_origin[0] - block_origin[0]
+    oj = target_origin[1] - block_origin[1]
+    n_out = mc_samples if separate_passes else 1
+    S = [np.zeros((nTi, nTj, C, H), dtype=np.float32) for _ in range(n_out)]
+    N = np.zeros((nTi, nTj, H), dtype=np.uint8)
+
+    for angle in angles:
+        t_az = time.time()
+        nvec, sections = grid_sections(angle, block_origin, V.shape[:2], target_origin, target_shape)
+        step = context_step["crossline" if 45 < (angle % 180) < 135 else "inline"]
+        accs = [np.zeros((nTi, nTj, C, H), dtype=np.float32) for _ in range(n_out)]
+        wsum = np.zeros((nTi, nTj, H), dtype=np.float32)
+
+        def _build(k, angle=angle, nvec=nvec, step=step):
+            p = sections[k]
+            chans = [gather_traces_bilinear(V, p + o * step * nvec[None, :]).T for o in range(-R, R + 1)]
+            raw = chans[R]
+            stack = np.stack([apply_normalization(c_, center, scale, lim) for c_ in chans], 0)
+            mask = (detect_no_data_mask(raw, verbose=False, **no_data_kwargs(model_no_data))
+                    if model_no_data is not None and getattr(model_no_data, "mask_no_data_zones", False)
+                    else None)
+            ln = SeismicLine(name=f"az{angle:g}_{k}", path="<rotated section>", seismic=stack[R],
+                             row_offset=0, n_samples_full=H, center=center, scale=scale,
+                             sample_interval=sample_interval, trace_spacing=trace_spacing,
+                             clip_limit=lim, context=stack if R > 0 else None, z_start=z_start,
+                             no_data_mask=mask)
+            if output_no_data is not None:
+                apply_no_data_mask_override(ln, **no_data_kwargs(output_no_data))
+            return ln
+
+        def _splat(k, ln, probs):
+            q = sections[k] - np.array([oi, oj], dtype=np.float64)
+            for p_i, prob in enumerate(probs):
+                splat_section_probs(accs[p_i], wsum if p_i == 0 else None, q, prob, ln.roi_mask)
+
+        with OrderedBackgroundWorker(post_workers) as post:
+            source = (_ordered_parallel(range(len(sections)), _build, build_workers,
+                                        max(2 * build_workers, prefetch))
+                      if build_workers > 1 else prefetch_lines(range(len(sections)), _build, prefetch))
+            for done, (k, ln) in enumerate(source):
+                if separate_passes:
+                    probs = [predict_line(model, ln, patch, stride, device, C, class_bias=class_bias,
+                                          mc_samples=1, mask_to_roi=False,
+                                          infer_batch_size=infer_batch_size, fp16=fp16,
+                                          mc_dropout=True)[0] for _ in range(mc_samples)]
+                else:
+                    probs = [predict_line(model, ln, patch, stride, device, C, class_bias=class_bias,
+                                          mc_samples=mc_samples, mask_to_roi=False,
+                                          infer_batch_size=infer_batch_size, fp16=fp16,
+                                          mc_dropout=mc_dropout)[0]]
+                post.submit(_splat, k, ln, probs)
+                if (done + 1) % 200 == 0:
+                    el = time.time() - t_az
+                    log(f"      {done + 1}/{len(sections)} sections, {el / 60:.1f} min, "
+                        f"~{el / (done + 1) * (len(sections) - done - 1) / 60:.0f} min left")
+
+        for a in range(nTi):                          # fold this direction into the mean
+            w = wsum[a]
+            valid = w > 1e-6
+            for S_p, acc in zip(S, accs):
+                S_p[a] += np.where(valid[:, None, :], acc[a] / np.maximum(w, 1e-8)[:, None, :], 0)
+            N[a] += valid
+        del accs, wsum
+        log(f"    direction {angle:g} deg: {len(sections)} sections, {(time.time() - t_az) / 60:.1f} min")
+
+    for a in range(nTi):
+        n_ = N[a].astype(np.float32)
+        for S_p in S:
+            S_p[a] /= np.maximum(n_, 1)[:, None, :]
+            S_p[a][np.broadcast_to((n_ == 0)[:, None, :], S_p[a].shape)] = np.nan
+    return (S if separate_passes else S[0]), N
+
+
+def multi_direction_tile_size(n_classes, n_samples, margin, ram_gb):
+    """Largest square target tile (traces per side) whose accumulators and
+    loaded block fit in ram_gb: 2 x float32 (C, H) per target trace (running
+    sum + one direction), wsum/count, plus the float32 block with margin."""
+    per_target = (8 * n_classes + 5) * n_samples
+    per_block = 4 * n_samples
+    budget = ram_gb * 1e9
+    T = 16
+    while (per_target * (T + 16) ** 2 + per_block * (T + 16 + 2 * margin) ** 2) <= budget:
+        T += 16
+    return T
 
 
 def clean_prediction(pred, prob, min_object_pixels, classes=None):

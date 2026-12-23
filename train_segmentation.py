@@ -149,6 +149,15 @@ run_kfold = True
 # --- figures ------------------------------------------------------------------
 show_figures = True
 
+# --- scoring (Cells 3b, 6) ---------------------------------------------------
+# Despeckle predictions before scoring them (minority-class objects smaller
+# than min_object_pixels reassigned to their second most likely class). A
+# rule-based post-processing step, so False by default: the k-fold scores,
+# the score saved in each checkpoint (which predict_saved_model.py uses to
+# pick the best architecture) and the QC figures are then the model's raw
+# argmax, the same as predict_saved_model.py's despeckle_cube = False.
+despeckle = False
+
 # --- window construction (Cell 1) -------------------------------------------
 # There are no horizons on this survey, so there is no zone/ROI geometry --
 # the only thing left to decide is how much of the line is real data.
@@ -316,6 +325,7 @@ CFG = SimpleNamespace(
     run_kfold=run_kfold,
     epochs=epochs,
     show_figures=show_figures,
+    despeckle=despeckle,
     vertical_exaggeration=vertical_exaggeration,
 
     # --- paths ----------------------------------------------------------------
@@ -945,7 +955,8 @@ if CFG.run_kfold:
             print(f"\nOut-of-fold evaluation: every line predicted by the fold model that "
                   f"never saw it; class bias tuned on all lines pooled.")
             OOF = L.evaluate_out_of_fold(annotated, KFOLD_RESULTS, CFG, DEVICE, IN_CHANNELS,
-                                         archs=CFG.archs, tol=CFG.tolerance_px)
+                                         archs=CFG.archs, tol=CFG.tolerance_px,
+                                         despeckle=CFG.despeckle)
         else:
             print("This is an assessment, not a deployable model -- Cells 5/6 below train "
                   "and save the checkpoint.")
@@ -1219,7 +1230,13 @@ for arch, r in RUNS.items():
             # checkpoints by kfold_mean_minority_f1.
             kfold_mean_minority_f1=o["mean_fold_minority_f1"],
             kfold_std_minority_f1=o["std_fold_minority_f1"],
-            kfold_n_folds=len(o["per_line"]))
+            kfold_n_folds=len(o["per_line"]),
+            # The bias each held-out line was scored with (tuned on the OTHER
+            # lines' out-of-fold logits), so later evaluations of the fold
+            # models use it rather than
+            # class_bias, which was tuned on every line including that one.
+            nested_bias_per_line={pl["line"]: [float(v) for v in fb]
+                                  for pl, fb in zip(o["per_line"], o["fold_bias"])})
     else:
         _metrics.update(evaluation=f"hold-out line {val_lines[0].name}")
         # The k-fold score (mean over every held-out line) is the more
@@ -1353,7 +1370,8 @@ else:
         prob_arch, pred_map_arch, _ = L.predict_line(r["model"], vl, CFG.patch, CFG.stride_infer, DEVICE,
                                              L.N_CLASSES, class_bias=r["bias"], mc_samples=CFG.mc_samples,
                                              infer_batch_size=CFG.infer_batch_size)
-        pred_clean_arch = L.clean_prediction(pred_map_arch, prob_arch, _mop, classes=list(_mop.keys()))
+        pred_clean_arch = (L.clean_prediction(pred_map_arch, prob_arch, _mop, classes=list(_mop.keys()))
+                           if CFG.despeckle else pred_map_arch)
         n_pred_obj = L.ndi.label(pred_clean_arch == _T)[1]
         print(f"{arch:<16} painted={n_true_obj:>4d} objects   predicted={n_pred_obj:>4d} objects"
               f"   (pixel F1 {r['metrics']['f1'][_T]:.3f})")
@@ -1424,7 +1442,7 @@ if FINAL_ALL_LINES:
         axes[1].set_title("(b) painted labels (blank = unpainted, not defaulted)")
         L.imshow_classes(axes[2], pred_oof, roi_mask=ln.roi_mask, aspect=aspect_for(ln))
         axes[2].set_title(f"(c) predicted by the {WINNER} fold model that never saw this line "
-                          f"(out-of-fold, 1 pass, despeckled)")
+                          f"(out-of-fold, 1 pass{', despeckled' if CFG.despeckle else ''})")
         axes[3].imshow(ln.seismic, aspect=aspect_for(ln), **L.seismic_imshow_kw())
         axes[3].imshow(err, cmap=truth_cmap, vmin=-0.5, vmax=2.5, aspect=aspect_for(ln),
                        interpolation="nearest")
@@ -1441,7 +1459,8 @@ else:
     prob_map, pred_map, unc_map = L.predict_line(model, vl, CFG.patch, CFG.stride_infer, DEVICE,
                                           L.N_CLASSES, class_bias=bias, mc_samples=CFG.mc_samples,
                                           infer_batch_size=CFG.infer_batch_size)
-    pred_clean = L.clean_prediction(pred_map, prob_map, _mop, classes=list(_mop.keys()))
+    pred_clean = (L.clean_prediction(pred_map, prob_map, _mop, classes=list(_mop.keys()))
+                  if CFG.despeckle else pred_map)
     truth = vl.labels()
 
     fig, axes = plt.subplots(4, 1, figsize=(15, 13), sharex=True)

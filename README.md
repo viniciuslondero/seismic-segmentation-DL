@@ -19,9 +19,12 @@ colours and which ones are rare in one block of the training script.
   way. Strict and boundary-tolerant F1 are reported per class.
 - **Rare and thin classes.** Oversampling and Dice loss for minority classes,
   random rotation, and patches of several sizes.
-- **3D prediction.** Class and probability cubes along inlines, crosslines or
-  both, combined pixel by pixel (mean or per-class maximum), with Monte Carlo
-  dropout. Runs on volumes larger than RAM.
+- **3D prediction in several directions.** Class and probability cubes along
+  inlines, crosslines, both, or parallel vertical sections in 4, 8 or 16
+  directions, with Monte Carlo dropout. Runs on volumes larger than RAM.
+- **Maps and 3D bodies.** From a class cube: top, base and thickness of a unit,
+  the bodies of a thin class inside it, and the thickest interval that no other
+  class interrupts.
 - **Point cloud export.** Any predicted cube can be written as an x y z value
   text file.
 
@@ -64,14 +67,51 @@ in the scripts.
    one checkpoint per architecture. Annotations are saved, so later runs skip
    the lines already painted.
 4. **Predict.** In `predict_saved_model.py`, set `predict_volume_path`,
-   `predict_direction` (`"inline"`, `"xline"` or `"both"`) and
-   `predict_line_range`, then run it. It loads the best checkpoint and reads all
-   preprocessing settings and the class scheme from it.
-5. **Point cloud (optional).** `segy_to_point_cloud.py` converts a cube to a
+   `predict_direction` (see below), `build_probability_cube = True` for a 3D
+   cube, and `predict_line_range`, then run it. It loads the best checkpoint and
+   reads all preprocessing settings and the class scheme from it.
+5. **Map (optional).** In `map_class_cube.py`, set `SEGY_PATH`, `CLASS_NAMES`
+   and which classes form the unit, its thickness, the thin bodies and the
+   uninterrupted intervals, then run it. It needs no GPU.
+6. **Point cloud (optional).** `segy_to_point_cloud.py` converts a cube to a
    point cloud.
 
 The scripts are organised in `#%%` cells, so they can also be run cell by cell
 in Spyder or VS Code.
+
+## Prediction directions
+
+`predict_direction` in `predict_saved_model.py` sets which vertical sections the
+cube is predicted on:
+
+| Value | Sections | Combined by |
+|---|---|---|
+| `"inline"`, `"xline"` | inlines or crosslines only | - |
+| `"both"` | inlines and crosslines | mean or per-class maximum (`both_combine`) |
+| `"4dir"` | every 45° | mean |
+| `"8dir"` (default) | every 22.5° | mean |
+| `"16dir"` | every 11.25° | mean |
+
+With `"4dir"`, `"8dir"` and `"16dir"`, each direction covers the area with
+parallel sections one bin apart. 0° is the inline direction and 90° the
+crossline direction. The traces of a section are interpolated from the four
+nearest real traces, and its 2.5D neighbours are the parallel sections of the
+same direction. The class probabilities of each direction are spread back onto
+the grid and averaged per voxel, and the most likely class is kept.
+
+- The Monte Carlo dropout passes are split among the directions, so more
+  directions do not multiply the number of passes
+  (`multi_mc_samples_per_direction` changes this).
+- The volume must be a full rectangle of traces with square bins.
+- The area is predicted tile by tile. `multi_ram_gb` sets the RAM for one tile
+  (48 GB by default; lower it on a smaller machine).
+- A stopped run resumes from its last finished tile. If you change the model or
+  the settings, first delete the `_scratch_multi_*` files in `predictions_3d/`.
+
+`despeckle_cube = True` removes small specks from the class cube: objects of a
+rare class smaller than a set number of pixels in a section get their second
+most likely class. It is off by default, and so is despeckling in the
+cross-validation scores, which use the model's raw output.
 
 ## Scripts
 
@@ -80,6 +120,7 @@ in Spyder or VS Code.
 | `train_segmentation.py` | Annotation, k-fold evaluation, training, checkpoints |
 | `predict_saved_model.py` | Prediction on 2D lines or a 3D volume; SEG-Y cubes |
 | `seismic_seg_lib.py` | The library both use: data, models, training, metrics, SEG-Y I/O |
+| `map_class_cube.py` | Maps, 3D bodies and summary numbers from a class cube |
 | `segy_to_point_cloud.py` | Exports a class or probability cube as an x y z value text file |
 
 ## Outputs
@@ -87,10 +128,20 @@ in Spyder or VS Code.
 Predicted cubes are written to `segmentation_output/predictions_3d/`:
 
 - `class_cube_<model>_<direction>_<range>_step<n>.sgy`: class index per sample,
-  -1 where nothing was predicted.
+  -1 where nothing was predicted. The name ends in `_despeckled` when
+  `despeckle_cube` is on.
 - `<class>_prob_cube_....sgy`: the probability of one class, from 0 to 1.
 
 The cubes keep the geometry and coordinates of the source volume.
+
+`map_class_cube.py` writes to `segmentation_output/maps/`: the maps as `.npz`,
+`.png` and an x y value text table, one row per 3D body in a `.csv`, and the
+summary numbers in a `.json`.
+
+## Citation
+
+If you use this code, please cite it with the details in
+[CITATION.cff](CITATION.cff), or with *Cite this repository* on GitHub.
 
 ## License
 
